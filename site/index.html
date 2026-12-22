@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tool ledger: agent tool calls that never run twice</title>
+<style>
+  :root { --bg:#fafaf8; --fg:#1d1d1b; --muted:#6b6b66; --card:#fff; --line:#e4e4de; --ok:#2f7d4f; --warn:#b7791f; --bad:#b4441f; --info:#2d6cdf; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#161614; --fg:#ececE6; --muted:#9a9a92; --card:#1f1f1c; --line:#33332f; --ok:#5cb985; --warn:#d9a441; --bad:#e8794f; --info:#6c9cf5; } }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.5 system-ui, sans-serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 26px 16px 60px; } h1 { margin:0 0 4px; font-size:1.6rem; } h2 { margin:30px 0 8px; font-size:1.15rem; }
+  .sub { color: var(--muted); } table { width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--line); font-size:.9rem; }
+  th, td { text-align:left; padding:7px 10px; border-bottom:1px solid var(--line); vertical-align:top; } th { color:var(--muted); } .n { text-align:right; }
+  .pill { color:#fff; padding:1px 9px; border-radius:99px; font-size:.78rem; font-weight:600; }
+  .succeeded { background:var(--ok); } .started { background:var(--info); } .needs_review { background:var(--bad); } .failed { background:var(--warn); }
+  button { background:var(--info); color:#fff; border:0; border-radius:6px; padding:4px 10px; margin-right:6px; cursor:pointer; font:inherit; font-size:.82rem; }
+  .cards { display:flex; gap:10px; flex-wrap:wrap; } .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px 14px; min-width:120px; }
+  .card b { display:block; font-size:1.5rem; } code { font-size:.82rem; } .scroll { overflow-x:auto; } .good { color:var(--ok); font-weight:700; } .bad { color:var(--bad); font-weight:700; }
+  input { padding:6px 9px; border:1px solid var(--line); border-radius:6px; background:var(--card); color:var(--fg); }
+</style></head>
+<body><main>
+<h1>Tool ledger</h1>
+<p class="sub">Every agent tool call is recorded before it runs, so a retry, a timeout or a crash cannot charge, email or ship twice.</p>
+
+<h2>Crash test: workers killed at random while paying for orders</h2>
+<div class="scroll"><table id="chaos"><thead><tr><th>Mode</th><th class="n">Processes killed</th><th class="n">Charges made</th><th class="n">Customers charged twice</th><th class="n">Never charged</th><th class="n">Held for review</th></tr></thead><tbody></tbody></table></div>
+<p class="sub" id="chaosNote">No results file yet. Run <code>python -m toolledger.chaos run --json &gt; results/chaos.json</code>.</p>
+
+<h2>Live operations</h2>
+<div class="cards" id="cards"></div>
+<p class="sub">Operations held for review need a person: did the effect really happen? <input id="token" type="password" placeholder="Admin token (blank in local dev)"></p>
+<div class="scroll"><table id="ops"><thead><tr><th>State</th><th>Tool</th><th>Arguments</th><th class="n">Attempts</th><th>Detail</th></tr></thead><tbody></tbody></table></div>
+</main>
+<script>
+const el = (t, text, cls) => { const e = document.createElement(t); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e; };
+fetch('/api/chaos').then(r => r.json()).then(rows => {
+  const body = document.querySelector('#chaos tbody');
+  rows.forEach(x => { const tr = el('tr'); tr.append(el('td', x.mode), el('td', x.processes_killed, 'n'), el('td', x.charges_made, 'n'),
+    el('td', x.customers_charged_twice, 'n ' + (x.customers_charged_twice ? 'bad' : 'good')), el('td', x.never_charged, 'n'), el('td', x.held_for_review, 'n')); body.append(tr); });
+  if (rows.length) document.getElementById('chaosNote').textContent = rows[0].orders + ' orders, ' + rows[0].workers + ' workers each trying every order. "Naive" retries blindly; the ledger modes record each call first.';
+});
+async function resolve(id, happened) {
+  const r = await fetch('/api/ops/' + id + '/resolve', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Admin-Token': document.getElementById('token').value },
+    body: JSON.stringify({ happened, result: happened ? { resolved_by: 'human' } : null }) });
+  if (!r.ok) alert(r.status === 401 ? 'Wrong admin token' : 'Could not resolve'); load();
+}
+function load() {
+  fetch('/api/ops').then(r => r.json()).then(d => {
+    const cards = document.getElementById('cards'); cards.replaceChildren();
+    Object.entries(d.counts).forEach(([k, v]) => { const c = el('div', undefined, 'card'); c.append(el('b', v), el('span', k.replace('_', ' '), 'sub')); cards.append(c); });
+    const body = document.querySelector('#ops tbody'); body.replaceChildren();
+    d.ops.slice().reverse().forEach(o => {
+      const tr = el('tr'), st = el('td'); st.append(el('span', o.state.replace('_', ' '), 'pill ' + o.state));
+      const detail = el('td');
+      if (o.state === 'needs_review') { const a = el('button', 'It happened'), b = el('button', 'It did not'); a.onclick = () => resolve(o.op_id, true); b.onclick = () => resolve(o.op_id, false); detail.append(a, b); }
+      else detail.append(el('code', o.result || o.error || ''));
+      tr.append(st, el('td', o.tool), el('td', o.args, 'code'), el('td', o.attempts, 'n'), detail); body.append(tr);
+    });
+  });
+}
+load(); setInterval(load, 3000);
+</script></body></html>

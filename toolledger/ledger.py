@@ -179,6 +179,19 @@ class Ledger:
             db.execute("update ops set lease_until=0, error=?, updated=? where op_id=? and owner=? and state='started'",
                        (error, self.clock(), op_id, owner))
 
+    def resolve(self, op_id: str, happened: bool, result=None):
+        """A human settles an operation held for review.
+
+        happened=True   the effect did occur: store `result`; the agent will get it as a replay.
+        happened=False  it did not occur: mark it failed so the next attempt runs it again.
+        """
+        with self._db() as db:
+            state, res = ("succeeded", json.dumps(result, default=str)) if happened else ("failed", None)
+            cur = db.execute("update ops set state=?, result=?, updated=? where op_id=? and state='needs_review'",
+                             (state, res, self.clock(), op_id))
+            if cur.rowcount != 1:
+                raise KeyError(f"{op_id} is not waiting for review")
+
     def get(self, op_id: str):
         with self._db() as db:
             row = db.execute("select * from ops where op_id=?", (op_id,)).fetchone()
