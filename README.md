@@ -67,5 +67,5 @@ The tool keeps its normal schema; the agent supplies a stable `run_id`. Tested w
 
 ```bash
 python -m venv .venv && .venv/Scripts/pip install -r requirements.txt     # Windows
-.venv/Scripts/python -m pytest -q                                         # 30 tests (the chaos tests take ~20 s)
+.venv/Scripts/python -m pytest -q                                         # 31 tests (the chaos tests take ~20 s)
 ```
