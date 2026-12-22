@@ -68,18 +68,42 @@ class Ledger:
         return db
 
     # ---- the one public call -------------------------------------------------------------------
-    def run(self, run_id: str, tool: str, args: dict, fn, *, step: str = "", pass_key: bool = False) -> Outcome:
+    def run(self, run_id: str, tool: str, args: dict, fn, *, step: str = "", pass_key: bool = False,
+            reconcile=None, idempotent: bool = False) -> Outcome:
         """Run `fn(**args)` at most once for this operation, returning the stored result on repeats.
 
-        pass_key: also hand the operation id to the tool as `idempotency_key`, so a downstream
-        service that supports keys can protect itself too.
+        pass_key    also hand the operation id to the tool as `idempotency_key`, so a downstream
+                    service that supports keys can protect itself too.
+        reconcile   `reconcile(args, op_id)` asks the downstream service whether an earlier, unrecorded
+                    attempt took effect. Return its result if yes, None if it definitely did not, or
+                    raise if it cannot tell. Used only after a worker died mid-call.
+        idempotent  the downstream service itself de-duplicates by key, so re-running is always safe
+                    (implies pass_key).
         """
         op_id = make_op_id(run_id, tool, args, step)
         owner = uuid.uuid4().hex
+        pass_key = pass_key or idempotent
         action, row = self._claim(op_id, run_id, tool, args, owner)
         if action == "replay":
             return Outcome(json.loads(row["result"]), op_id, replayed=True, attempts=row["attempts"])
-        # action == "execute"
+        reconciled = False
+        if action == "recover":
+            # An earlier worker died or hung and we do not know if its effect happened.
+            attempts = self._take_over(op_id, owner)
+            row = {"attempts": attempts}
+            if reconcile is not None:
+                try:
+                    found = reconcile(args, op_id)
+                except Exception:
+                    self._mark_review(op_id)
+                    raise NeedsReview(op_id)
+                if found is not None:                 # the earlier attempt DID happen: record it, do not repeat it
+                    self._settle(op_id, owner, "succeeded", result=json.dumps(found, default=str))
+                    return Outcome(found, op_id, reconciled=True, attempts=attempts)
+                reconciled = True                     # confirmed it did NOT happen: safe to run
+            elif not idempotent:
+                self._mark_review(op_id)
+                raise NeedsReview(op_id)
         try:
             result = fn(**args, **({"idempotency_key": op_id} if pass_key else {}))
         except NoEffect as e:
@@ -89,7 +113,7 @@ class Ledger:
             self._expire_lease(op_id, owner, repr(e))   # outcome unknown: the next caller must check
             raise
         self._settle(op_id, owner, "succeeded", result=json.dumps(result, default=str))
-        return Outcome(result, op_id, attempts=row["attempts"])
+        return Outcome(result, op_id, reconciled=reconciled, attempts=row["attempts"])
 
     # ---- internals -----------------------------------------------------------------------------
     def _claim(self, op_id, run_id, tool, args, owner):
@@ -119,16 +143,29 @@ class Ledger:
             if row["lease_until"] > now:
                 db.execute("commit")
                 raise InProgress(op_id)
-            # The earlier worker died or hung and we cannot tell if the effect happened: never guess.
-            db.execute("update ops set state='needs_review', updated=? where op_id=?", (now, op_id))
             db.execute("commit")
-            raise NeedsReview(op_id)
+            return "recover", row
         except BaseException:
             if db.in_transaction:
                 db.execute("rollback")
             raise
         finally:
             db.close()
+
+    def _take_over(self, op_id, owner) -> int:
+        """Atomically claim an operation whose lease ran out. Only one worker can win."""
+        now = self.clock()
+        with self._db() as db:
+            cur = db.execute("update ops set owner=?, lease_until=?, attempts=attempts+1, updated=? "
+                             "where op_id=? and state='started' and lease_until<=?",
+                             (owner, now + self.lease, now, op_id, now))
+            if cur.rowcount != 1:
+                raise InProgress(op_id)               # someone else recovered it first
+            return db.execute("select attempts from ops where op_id=?", (op_id,)).fetchone()["attempts"]
+
+    def _mark_review(self, op_id):
+        with self._db() as db:
+            db.execute("update ops set state='needs_review', updated=? where op_id=?", (self.clock(), op_id))
 
     def _settle(self, op_id, owner, state, result=None, error=None):
         with self._db() as db:
